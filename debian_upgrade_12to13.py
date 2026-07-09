@@ -76,6 +76,230 @@ def ssh_exec(host, command, timeout=600):
         return -1, "", "Timeout"
 
 
+def build_argument_parser():
+    """Build CLI arguments for normal upgrades and optional vCenter snapshots."""
+    parser = argparse.ArgumentParser(description=f"Debian {OLD_VERSION}->{NEW_VERSION} Upgrade Script (Public Server)")
+    parser.add_argument("hostname", help="Target hostname (e.g., debian-host.example.com)")
+    parser.add_argument("--dry-run", action="store_true", help="Only run checks + simulate, don't actually upgrade")
+    parser.add_argument("--skip-reboot", action="store_true", help="Skip reboot after upgrade")
+    parser.add_argument("--force", action="store_true", help="Continue even if pre-checks have warnings")
+    parser.add_argument(
+        "--with-vcenter-snapshot",
+        action="store_true",
+        help="Create a vCenter snapshot before the real upgrade. Disabled by default.",
+    )
+    parser.add_argument(
+        "--delete-vcenter-snapshot-after-success",
+        action="store_true",
+        help="Delete the snapshot created by this run after post-checks pass.",
+    )
+    parser.add_argument(
+        "--vcenter-map",
+        default=None,
+        help="Path to hostname-to-vCenter VM mapping JSON. Can also use VCENTER_VM_MAP.",
+    )
+    parser.add_argument(
+        "--vcenter-snapshot-name",
+        default=None,
+        help="Snapshot name. Defaults to pre-upgrade-<old>-<new>-<timestamp>.",
+    )
+    parser.add_argument(
+        "--vcenter-insecure",
+        action="store_true",
+        help="Disable TLS certificate verification for vCenter API calls.",
+    )
+    return parser
+
+
+def validate_cli_args(args):
+    """Validate cross-option requirements argparse cannot express directly."""
+    if args.delete_vcenter_snapshot_after_success and not args.with_vcenter_snapshot:
+        raise ValueError("--delete-vcenter-snapshot-after-success requires --with-vcenter-snapshot")
+
+
+def _truthy(value):
+    return str(value).lower() in {"1", "true", "yes", "on"}
+
+
+def load_vcenter_snapshot_config(hostname, args, environ=None):
+    """Load vCenter credentials and user-owned hostname mapping."""
+    if not args.with_vcenter_snapshot:
+        return None
+
+    env = os.environ if environ is None else environ
+    missing = []
+    vcenter_host = env.get("VCENTER_HOST", "").strip()
+    vcenter_user = env.get("VCENTER_USER", "").strip()
+    vcenter_password = env.get("VCENTER_PASSWORD", "")
+    map_path = args.vcenter_map or env.get("VCENTER_VM_MAP", "")
+
+    if not vcenter_host:
+        missing.append("VCENTER_HOST")
+    if not vcenter_user:
+        missing.append("VCENTER_USER")
+    if not vcenter_password:
+        missing.append("VCENTER_PASSWORD")
+    if not map_path:
+        missing.append("--vcenter-map or VCENTER_VM_MAP")
+    if missing:
+        raise ValueError("vCenter snapshot requires " + ", ".join(missing))
+
+    with open(map_path, "r", encoding="utf-8") as fp:
+        mapping_data = json.load(fp)
+
+    host_mapping = mapping_data.get("hosts", mapping_data)
+    vm_entry = host_mapping.get(hostname)
+    if vm_entry is None:
+        raise ValueError(f"No vCenter VM mapping found for hostname: {hostname}")
+
+    if isinstance(vm_entry, str):
+        vm_id = vm_entry
+        vm_name = None
+    elif isinstance(vm_entry, dict):
+        vm_id = vm_entry.get("vm_id")
+        vm_name = vm_entry.get("vm_name")
+    else:
+        raise ValueError(f"Invalid vCenter mapping for hostname: {hostname}")
+
+    if not vm_id and not vm_name:
+        raise ValueError(f"vCenter mapping for {hostname} must include vm_id or vm_name")
+
+    return {
+        "vcenter_host": vcenter_host,
+        "vcenter_user": vcenter_user,
+        "vcenter_password": vcenter_password,
+        "vm_id": vm_id,
+        "vm_name": vm_name,
+        "verify_tls": not (args.vcenter_insecure or _truthy(env.get("VCENTER_INSECURE", ""))),
+        "snapshot_name": args.vcenter_snapshot_name,
+    }
+
+
+class VCenterRestClient:
+    """Minimal vCenter REST adapter intended for user customization."""
+
+    def __init__(self, config):
+        self.config = config
+        self.session_id = None
+        self.ssl_context = None
+        if not config["verify_tls"]:
+            import ssl
+            self.ssl_context = ssl.create_default_context()
+            self.ssl_context.check_hostname = False
+            self.ssl_context.verify_mode = ssl.CERT_NONE
+
+    def _request(self, method, endpoint, data=None, basic_auth=False):
+        import base64
+        import urllib.error
+        import urllib.request
+
+        url = f"https://{self.config['vcenter_host']}/api{endpoint}"
+        request = urllib.request.Request(url, method=method)
+        request.add_header("Content-Type", "application/json")
+        if basic_auth:
+            raw = f"{self.config['vcenter_user']}:{self.config['vcenter_password']}".encode()
+            request.add_header("Authorization", "Basic " + base64.b64encode(raw).decode())
+        elif self.session_id:
+            request.add_header("vmware-api-session-id", self.session_id)
+        if data is not None:
+            request.data = json.dumps(data).encode("utf-8")
+
+        try:
+            with urllib.request.urlopen(request, context=self.ssl_context, timeout=120) as response:
+                body = response.read().decode("utf-8")
+                return response.status, json.loads(body) if body else {}
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8") if exc.fp else ""
+            return exc.code, {"error": body}
+
+    def login(self):
+        status, data = self._request("POST", "/session", basic_auth=True)
+        if status not in {200, 201}:
+            raise RuntimeError(f"vCenter login failed: {data}")
+        self.session_id = data if isinstance(data, str) else data.get("value") or data.get("session_id")
+        if not self.session_id:
+            raise RuntimeError(f"vCenter login returned no session id: {data}")
+
+    def logout(self):
+        if self.session_id:
+            self._request("DELETE", "/session")
+            self.session_id = None
+
+    def find_vm_id_by_name(self, vm_name):
+        encoded_name = urllib.parse.quote(vm_name)
+        status, data = self._request("GET", f"/vcenter/vm?names={encoded_name}")
+        if status != 200 or not isinstance(data, list) or not data:
+            raise RuntimeError(f"vCenter VM not found by name: {vm_name}")
+        return data[0].get("vm")
+
+    def create_snapshot(self, vm_id, snapshot_name):
+        payload = {
+            "name": snapshot_name,
+            "description": "Created by Debian in-place upgrade helper",
+            "memory": False,
+            "quiesce": True,
+        }
+        status, data = self._request("POST", f"/vcenter/vm/{urllib.parse.quote(vm_id)}/snapshots", payload)
+        if status not in {200, 201, 202, 204}:
+            raise RuntimeError(f"vCenter snapshot creation failed: {data}")
+        if isinstance(data, dict):
+            return data.get("snapshot") or data.get("id") or data.get("value")
+        return data if isinstance(data, str) else None
+
+    def delete_snapshot(self, vm_id, snapshot_id):
+        endpoint = f"/vcenter/vm/{urllib.parse.quote(vm_id)}/snapshots/{urllib.parse.quote(snapshot_id)}"
+        status, data = self._request("DELETE", endpoint)
+        if status not in {200, 202, 204}:
+            raise RuntimeError(f"vCenter snapshot deletion failed: {data}")
+
+
+def _default_vcenter_snapshot_name():
+    timestamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    return f"pre-upgrade-d{OLD_VERSION}-d{NEW_VERSION}-{timestamp}"
+
+
+def create_vcenter_snapshot_if_requested(hostname, args):
+    """Create a vCenter snapshot only when explicitly requested."""
+    config = load_vcenter_snapshot_config(hostname, args)
+    if config is None:
+        return None
+    if args.dry_run:
+        log("vCenter snapshot config validated; dry-run will not create a snapshot")
+        return None
+
+    client = VCenterRestClient(config)
+    snapshot_name = config["snapshot_name"] or _default_vcenter_snapshot_name()
+    try:
+        client.login()
+        vm_id = config["vm_id"] or client.find_vm_id_by_name(config["vm_name"])
+        snapshot_id = client.create_snapshot(vm_id, snapshot_name)
+        log(f"vCenter snapshot created: vm_id={vm_id}, snapshot={snapshot_id or snapshot_name}")
+        return {
+            "config": config,
+            "vm_id": vm_id,
+            "snapshot_id": snapshot_id,
+            "snapshot_name": snapshot_name,
+        }
+    finally:
+        client.logout()
+
+
+def delete_vcenter_snapshot_if_requested(snapshot_context, args):
+    """Delete the run-created snapshot after success only when explicitly requested."""
+    if not args.delete_vcenter_snapshot_after_success or not snapshot_context:
+        return
+    snapshot_id = snapshot_context.get("snapshot_id")
+    if not snapshot_id:
+        raise RuntimeError("vCenter did not return a snapshot id; cannot auto-delete it safely")
+    client = VCenterRestClient(snapshot_context["config"])
+    try:
+        client.login()
+        client.delete_snapshot(snapshot_context["vm_id"], snapshot_id)
+        log(f"vCenter snapshot deleted: vm_id={snapshot_context['vm_id']}, snapshot={snapshot_id}")
+    finally:
+        client.logout()
+
+
 # --- Pre-check Functions ---
 
 def run_prechecks(host):
@@ -471,13 +695,12 @@ def run_upgrade(host, skip_reboot=False):
 # --- Main Flow ---
 
 def main():
-    parser = argparse.ArgumentParser(description=f"Debian {OLD_VERSION}->{NEW_VERSION} Upgrade Script (Public Server)")
-    parser.add_argument("hostname", help="Target hostname (e.g., debian-host.example.com)")
-    parser.add_argument("--dry-run", action="store_true", help="Only run checks + simulate, don't actually upgrade")
-    parser.add_argument("--skip-reboot", action="store_true", help="Skip reboot after upgrade")
-    parser.add_argument("--force", action="store_true", help="Continue even if pre-checks have warnings")
-
+    parser = build_argument_parser()
     args = parser.parse_args()
+    try:
+        validate_cli_args(args)
+    except ValueError as exc:
+        parser.error(str(exc))
     hostname = args.hostname
 
     log(f"=== Debian {OLD_VERSION}->{NEW_VERSION} ({OLD_CODENAME}->{NEW_CODENAME}) Upgrade: {hostname} ===")
@@ -509,6 +732,13 @@ def main():
 
     if args.dry_run:
         log("\n=== Dry-Run: Simulating Upgrade ===")
+        try:
+            create_vcenter_snapshot_if_requested(hostname, args)
+        except Exception as exc:
+            log(f"vCenter snapshot config validation failed: {exc}", "ERROR")
+            send_sms(f"Upgrade dry-run failed on {hostname}: vCenter snapshot config invalid")
+            sys.exit(1)
+
         # Temporarily switch sources to simulate
         backup_sources(hostname)
         disable_third_party_sources(hostname)
@@ -558,6 +788,14 @@ def main():
 
     # Record pre-upgrade service list for comparison
     pre_services = precheck_results.get("running_services", "")
+    vcenter_snapshot = None
+
+    try:
+        vcenter_snapshot = create_vcenter_snapshot_if_requested(hostname, args)
+    except Exception as exc:
+        log(f"vCenter snapshot step failed: {exc}", "ERROR")
+        send_sms(f"Upgrade failed on {hostname}: vCenter snapshot failed")
+        sys.exit(1)
 
     # Backup and prepare
     backup_sources(hostname)
@@ -579,6 +817,11 @@ def main():
     # Run post-checks
     time.sleep(10)  # Give services time to start
     post_warnings, postcheck_results = run_postchecks(hostname, pre_services, skip_reboot=args.skip_reboot)
+    if not post_warnings:
+        try:
+            delete_vcenter_snapshot_if_requested(vcenter_snapshot, args)
+        except Exception as exc:
+            post_warnings.append(f"vCenter snapshot deletion failed: {exc}")
 
     log("\n=== Post-check Results ===")
     for key, value in postcheck_results.items():

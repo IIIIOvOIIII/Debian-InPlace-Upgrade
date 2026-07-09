@@ -1,0 +1,10 @@
+{
+  "hosts": {
+    "debian-host.example.com": {
+      "vm_id": "vm-example-id"
+    },
+    "another-host.example.com": {
+      "vm_name": "Another Debian VM"
+    }
+  }
+}

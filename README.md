@@ -9,6 +9,10 @@ The scripts are intended for remote servers where you want a repeatable
 pre-check, apt source migration, dry-run simulation, upgrade, reboot wait, and
 post-check flow.
 
+Optional vCenter snapshot support is built into both scripts, but it is disabled
+by default. It only runs when you pass `--with-vcenter-snapshot` and provide your
+own vCenter credentials plus a hostname-to-VM mapping file.
+
 ## What They Do
 
 Each script runs these steps on the target host over SSH:
@@ -25,6 +29,9 @@ Each script runs these steps on the target host over SSH:
    optional reboot.
 7. Run post-checks for version, kernel, dpkg audit, failed services, SSH,
    external connectivity, boot errors, and disk usage.
+8. If vCenter support is explicitly enabled, create a pre-upgrade snapshot
+   before any apt changes. If `--delete-vcenter-snapshot-after-success` is also
+   passed, delete the run-created snapshot only after post-checks pass.
 
 ## Requirements
 
@@ -32,6 +39,16 @@ Each script runs these steps on the target host over SSH:
 - SSH access to the target host
 - Root SSH access to the target host. The default is `SSH_USER=root`.
 - A real backup or snapshot plan before production use
+
+For optional vCenter snapshots:
+
+- vCenter REST API access from the machine running this script.
+- A vCenter user with permission to authenticate, read/list VMs, create
+  snapshots, and delete snapshots if you enable auto-deletion.
+- Environment variables `VCENTER_HOST`, `VCENTER_USER`, and `VCENTER_PASSWORD`.
+- A JSON mapping file passed by `--vcenter-map` or `VCENTER_VM_MAP`.
+- If your vCenter uses a private/self-signed certificate, either install the CA
+  locally or pass `--vcenter-insecure`.
 
 ## Usage
 
@@ -60,6 +77,82 @@ SSH_USER=root \
 SSH_IDENTITY_FILE=~/.ssh/id_ed25519 \
 python3 debian_upgrade_12to13.py debian-host.example.com --dry-run
 ```
+
+## Optional vCenter Snapshots
+
+vCenter support is an opt-in adapter. The public version contains no built-in
+vCenter hostnames, credentials, VM IDs, or environment-specific matching rules.
+You provide those details at runtime.
+
+Create a mapping file:
+
+```json
+{
+  "hosts": {
+    "debian-host.example.com": {
+      "vm_id": "vm-example-id"
+    }
+  }
+}
+```
+
+If you prefer matching by VM name, use `vm_name` instead. The script will call
+the generic vCenter VM list endpoint to resolve the VM ID:
+
+```json
+{
+  "hosts": {
+    "debian-host.example.com": {
+      "vm_name": "Debian Host"
+    }
+  }
+}
+```
+
+Run a dry-run with vCenter config validation only. This does not create a
+snapshot:
+
+```bash
+VCENTER_HOST=vcenter.example.com \
+VCENTER_USER=administrator@example.com \
+VCENTER_PASSWORD=REPLACE_WITH_VCENTER_PASSWORD \
+python3 debian_upgrade_12to13.py debian-host.example.com \
+  --dry-run \
+  --with-vcenter-snapshot \
+  --vcenter-map ./vcenter_vm_map.json
+```
+
+Run the upgrade and create a pre-upgrade snapshot:
+
+```bash
+VCENTER_HOST=vcenter.example.com \
+VCENTER_USER=administrator@example.com \
+VCENTER_PASSWORD=REPLACE_WITH_VCENTER_PASSWORD \
+python3 debian_upgrade_12to13.py debian-host.example.com \
+  --force \
+  --with-vcenter-snapshot \
+  --vcenter-map ./vcenter_vm_map.json
+```
+
+Delete the snapshot after successful post-checks:
+
+```bash
+VCENTER_HOST=vcenter.example.com \
+VCENTER_USER=administrator@example.com \
+VCENTER_PASSWORD=REPLACE_WITH_VCENTER_PASSWORD \
+python3 debian_upgrade_12to13.py debian-host.example.com \
+  --force \
+  --with-vcenter-snapshot \
+  --delete-vcenter-snapshot-after-success \
+  --vcenter-map ./vcenter_vm_map.json
+```
+
+By default, snapshots are kept for rollback. Auto-deletion only happens when all
+post-checks pass and vCenter returns a snapshot ID that can be deleted safely.
+
+If your environment uses different vCenter endpoints, inventory rules, folders,
+datacenters, tags, or permissions, customize the `VCenterRestClient` and
+`load_vcenter_snapshot_config()` functions in the script before using it.
 
 ## Optional SMS Notification
 
